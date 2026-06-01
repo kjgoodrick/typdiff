@@ -1,6 +1,9 @@
 use similar::{Algorithm, ChangeTag, DiffOp, TextDiff};
 
-use crate::{Block, DiffResult, DiffSpan, SpanTag, TypstLabel};
+use crate::{
+    Block, DiffResult, DiffSpan, SpanTag, TextRange, TypstLabel, figure_caption_range,
+    footnote_body_range, footnote_call_range, render::escape_content,
+};
 
 /// Diff two sequences of blocks, returning a list of diff results.
 ///
@@ -86,7 +89,7 @@ fn process_replace(old_range: &[Block], new_range: &[Block], results: &mut Vec<D
                 Some(t) => t,
                 None => continue,
             };
-            let ratio = text_similarity(&old_text, &new_text);
+            let ratio = text_similarity_for_matching(&old_text, &new_text);
             if ratio >= 0.5 {
                 candidates.push((oi, ni, ratio));
             }
@@ -121,7 +124,8 @@ fn process_replace(old_range: &[Block], new_range: &[Block], results: &mut Vec<D
             let old_b = &old_range[oi];
             let old_text = old_b.diff_text().unwrap();
             let new_text = new_b.diff_text().unwrap();
-            let spans = word_diff(&old_text, &new_text);
+            let spans = structured_text_diff(&old_text, &new_text)
+                .unwrap_or_else(|| word_diff(&old_text, &new_text));
             results.push(DiffResult::Modified {
                 kind: old_b.kind(),
                 spans,
@@ -129,6 +133,185 @@ fn process_replace(old_range: &[Block], new_range: &[Block], results: &mut Vec<D
         } else {
             results.push(DiffResult::Added(new_b.clone()));
         }
+    }
+}
+
+fn structured_text_diff(old_text: &str, new_text: &str) -> Option<Vec<DiffSpan>> {
+    footnote_diff(old_text, new_text).or_else(|| {
+        tracked_body_diff(
+            old_text,
+            new_text,
+            figure_caption_range(old_text),
+            figure_caption_range(new_text),
+            false,
+        )
+    })
+}
+
+fn footnote_diff(old_text: &str, new_text: &str) -> Option<Vec<DiffSpan>> {
+    tracked_body_diff(
+        old_text,
+        new_text,
+        footnote_body_range(old_text),
+        footnote_body_range(new_text),
+        true,
+    )
+    .or_else(|| footnote_added_or_removed_diff(old_text, new_text))
+}
+
+fn footnote_added_or_removed_diff(old_text: &str, new_text: &str) -> Option<Vec<DiffSpan>> {
+    match (footnote_call_range(old_text), footnote_call_range(new_text)) {
+        (None, Some(call_range))
+            if old_text.trim() == text_without_range(new_text, call_range).trim() =>
+        {
+            Some(spans_for_single_footnote_call_change(
+                new_text,
+                call_range,
+                SpanTag::Inserted,
+            ))
+        }
+        (Some(call_range), None)
+            if text_without_range(old_text, call_range).trim() == new_text.trim() =>
+        {
+            Some(spans_for_single_footnote_call_change(
+                old_text,
+                call_range,
+                SpanTag::Deleted,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn text_similarity_for_matching(old_text: &str, new_text: &str) -> f32 {
+    if footnote_call_range(old_text)
+        .is_some_and(|range| text_without_range(old_text, range).trim() == new_text.trim())
+        || footnote_call_range(new_text)
+            .is_some_and(|range| old_text.trim() == text_without_range(new_text, range).trim())
+    {
+        1.0
+    } else {
+        text_similarity(old_text, new_text)
+    }
+}
+
+fn tracked_body_diff(
+    old_text: &str,
+    new_text: &str,
+    old_range: Option<TextRange>,
+    new_range: Option<TextRange>,
+    require_single_side_outer_match: bool,
+) -> Option<Vec<DiffSpan>> {
+    match (old_range, new_range) {
+        (Some(old_range), Some(new_range))
+            if same_outer_text(old_text, new_text, old_range, new_range) =>
+        {
+            let mut spans = Vec::new();
+            push_span(&mut spans, SpanTag::Equal, &new_text[..new_range.start]);
+            spans.extend(word_diff(
+                &old_text[old_range.start..old_range.end],
+                &new_text[new_range.start..new_range.end],
+            ));
+            push_span(&mut spans, SpanTag::Equal, &new_text[new_range.end..]);
+            Some(coalesce_spans(spans))
+        }
+        (None, Some(new_range))
+            if !require_single_side_outer_match
+                || old_text.trim() == text_without_range(new_text, new_range).trim() =>
+        {
+            Some(spans_for_single_body_change(
+                new_text,
+                new_range,
+                SpanTag::Inserted,
+            ))
+        }
+        (Some(old_range), None)
+            if !require_single_side_outer_match
+                || text_without_range(old_text, old_range).trim() == new_text.trim() =>
+        {
+            Some(spans_for_single_body_change(
+                old_text,
+                old_range,
+                SpanTag::Deleted,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn same_outer_text(
+    old_text: &str,
+    new_text: &str,
+    old_range: TextRange,
+    new_range: TextRange,
+) -> bool {
+    old_text[..old_range.start] == new_text[..new_range.start]
+        && old_text[old_range.end..] == new_text[new_range.end..]
+}
+
+fn text_without_range(text: &str, range: TextRange) -> String {
+    let mut out = String::with_capacity(text.len() - (range.end - range.start));
+    out.push_str(&text[..range.start]);
+    out.push_str(&text[range.end..]);
+    out
+}
+
+fn spans_for_single_body_change(text: &str, range: TextRange, tag: SpanTag) -> Vec<DiffSpan> {
+    let mut spans = Vec::new();
+    push_span(&mut spans, SpanTag::Equal, &text[..range.start]);
+    push_span(&mut spans, tag, &text[range.start..range.end]);
+    push_span(&mut spans, SpanTag::Equal, &text[range.end..]);
+    spans
+}
+
+fn spans_for_single_footnote_call_change(
+    text: &str,
+    call_range: TextRange,
+    tag: SpanTag,
+) -> Vec<DiffSpan> {
+    let call_text = &text[call_range.start..call_range.end];
+    let Some(marked_call) = marked_whole_footnote_call(call_text, tag) else {
+        return spans_for_single_body_change(text, call_range, tag);
+    };
+
+    let mut spans = Vec::new();
+    push_span(&mut spans, SpanTag::Equal, &text[..call_range.start]);
+    push_span(&mut spans, SpanTag::Equal, &marked_call);
+    push_span(&mut spans, SpanTag::Equal, &text[call_range.end..]);
+    spans
+}
+
+fn marked_whole_footnote_call(call_text: &str, tag: SpanTag) -> Option<String> {
+    let body_range = footnote_body_range(call_text)?;
+    if !call_text.starts_with("#footnote[") {
+        return None;
+    }
+
+    let (func, marker_func) = match tag {
+        SpanTag::Deleted => ("diff-deleted", "diff-deleted-marker"),
+        SpanTag::Inserted => ("diff-added", "diff-added-marker"),
+        SpanTag::Equal => unreachable!("whole footnote call change cannot be equal"),
+    };
+
+    let mut marked_call = String::new();
+    marked_call.push_str("#footnote(numbering: n => ");
+    marked_call.push_str(marker_func);
+    marked_call.push_str("(n))[");
+    let escaped_body = escape_content(
+        &call_text[body_range.start..body_range.end],
+        tag == SpanTag::Deleted,
+    );
+    marked_call.push_str(&format!("#{func}[{}]", escaped_body));
+    marked_call.push_str(&call_text[body_range.end..]);
+    Some(marked_call)
+}
+
+fn push_span(spans: &mut Vec<DiffSpan>, tag: SpanTag, text: &str) {
+    if !text.is_empty() {
+        spans.push(DiffSpan {
+            tag,
+            text: text.to_string(),
+        });
     }
 }
 

@@ -1,6 +1,9 @@
 use std::fmt::Write;
 
-use crate::{Block, BlockKind, DiffResult, DiffSpan, SpanTag, TypstLabel};
+use crate::{
+    Block, BlockKind, DiffResult, DiffSpan, SpanTag, TypstLabel, figure_caption_range,
+    footnote_body_range, footnote_call_range, is_trackable_func_call, tracked_content_range,
+};
 
 const PREAMBLE: &str = r##"#let diff-added(body) = {
   set text(fill: rgb("#0000ff"))
@@ -10,6 +13,14 @@ const PREAMBLE: &str = r##"#let diff-added(body) = {
   set text(fill: rgb("#cc0000"))
   strike(body)
 }
+#let diff-added-marker(n) = {
+  set text(fill: rgb("#0000ff"))
+  underline(str(n))
+}
+#let diff-deleted-marker(n) = {
+  set text(fill: rgb("#cc0000"))
+  str(n) + "\u{0336}"
+}
 "##;
 
 /// Render a list of diff results into a compilable Typst source string.
@@ -18,22 +29,23 @@ pub fn render(results: &[DiffResult]) -> String {
     out.push_str(PREAMBLE);
     out.push('\n');
 
-    for result in results {
+    for (index, result) in results.iter().enumerate() {
+        let next = results.get(index + 1);
         match result {
             DiffResult::Unchanged(block) => {
                 render_block(block, &mut out);
                 out.push('\n');
             }
             DiffResult::Added(block) => {
-                render_added_or_deleted(block, DiffTag::Added, &mut out);
+                render_added_or_deleted(block, DiffTag::Added, next, &mut out);
                 out.push('\n');
             }
             DiffResult::Deleted(block) => {
-                render_added_or_deleted(block, DiffTag::Deleted, &mut out);
+                render_added_or_deleted(block, DiffTag::Deleted, next, &mut out);
                 out.push('\n');
             }
             DiffResult::Modified { kind, spans } => {
-                render_modified(kind, spans, &mut out);
+                render_modified(kind, spans, next, &mut out);
                 out.push('\n');
             }
         }
@@ -96,7 +108,12 @@ fn is_label_only(text: &str) -> bool {
 }
 
 /// Render a block wrapped in #diff-added[...] or #diff-deleted[...].
-fn render_added_or_deleted(block: &Block, tag: DiffTag, out: &mut String) {
+fn render_added_or_deleted(
+    block: &Block,
+    tag: DiffTag,
+    next: Option<&DiffResult>,
+    out: &mut String,
+) {
     let escape_refs = tag == DiffTag::Deleted;
     let func = tag.func_name();
 
@@ -110,13 +127,15 @@ fn render_added_or_deleted(block: &Block, tag: DiffTag, out: &mut String) {
                 }
                 return;
             }
-            write!(
-                out,
-                "#{}[{}]",
-                func,
-                escape_content(source_text, escape_refs)
-            )
-            .unwrap();
+            if footnote_call_range(source_text).is_some() {
+                render_styled_content(source_text, tag, out);
+                return;
+            }
+            if is_trackable_func_call(source_text) && next_is_label(next) {
+                render_label_target_func_call(source_text, tag, out);
+                return;
+            }
+            render_diff_wrapper(source_text, tag, out);
         }
         Block::Heading { depth, body_text } => {
             write_heading_prefix(*depth, out);
@@ -145,6 +164,21 @@ fn render_added_or_deleted(block: &Block, tag: DiffTag, out: &mut String) {
         Block::RawBlock { content } | Block::Equation { content, .. } => {
             write!(out, "#{}[{}]", func, escape_content(content, escape_refs)).unwrap();
         }
+        Block::FuncCall { content } if is_trackable_func_call(content) && next_is_label(next) => {
+            render_label_target_func_call(content, tag, out);
+        }
+        Block::FuncCall { content }
+            if figure_caption_range(content).is_some()
+                && footnote_call_range(content).is_some() =>
+        {
+            render_diff_wrapper_with_marked_footnotes(content, tag, out);
+        }
+        Block::FuncCall { content } if footnote_call_range(content).is_some() => {
+            render_styled_content(content, tag, out);
+        }
+        Block::FuncCall { content } if tracked_content_range(content).is_some() => {
+            write!(out, "#{}[{}]", func, escape_content(content, escape_refs)).unwrap();
+        }
         // FuncCall represents code-mode expressions (#import, #show, etc.).
         // Wrapping them in a content block would change their semantics,
         // so we output added code as-is and deleted code as comments.
@@ -166,17 +200,209 @@ fn render_added_or_deleted(block: &Block, tag: DiffTag, out: &mut String) {
     }
 }
 
+fn render_label_target_func_call(content: &str, tag: DiffTag, out: &mut String) {
+    if tracked_content_range(content).is_some() {
+        render_tracked_func_call_content(content, tag, out);
+    } else {
+        out.push_str(content);
+    }
+}
+
+fn next_is_label(next: Option<&DiffResult>) -> bool {
+    next.is_some_and(|result| match result {
+        DiffResult::Unchanged(Block::Paragraph { source_text })
+        | DiffResult::Added(Block::Paragraph { source_text }) => is_label_only(source_text),
+        _ => false,
+    })
+}
+
+fn render_tracked_func_call_content(content: &str, tag: DiffTag, out: &mut String) {
+    if let Some(range) = tracked_content_range(content) {
+        out.push_str(&content[..range.start]);
+        render_styled_content(&content[range.start..range.end], tag, out);
+        out.push_str(&content[range.end..]);
+    } else {
+        out.push_str(content);
+    }
+}
+
+fn render_styled_content(text: &str, tag: DiffTag, out: &mut String) -> bool {
+    let mut cursor = 0;
+    let mut last_was_diff = false;
+    let mut found_footnote = false;
+
+    while cursor < text.len() {
+        let Some(range) = footnote_call_range(&text[cursor..]) else {
+            break;
+        };
+        found_footnote = true;
+        let start = cursor + range.start;
+        let end = cursor + range.end;
+
+        if start > cursor {
+            render_diff_wrapper(&text[cursor..start], tag, out);
+        }
+
+        render_marked_footnote_call(&text[start..end], tag, out);
+        last_was_diff = false;
+        cursor = end;
+    }
+
+    if cursor < text.len() {
+        last_was_diff = render_diff_wrapper(&text[cursor..], tag, out);
+    } else if !found_footnote {
+        last_was_diff = render_diff_wrapper(text, tag, out);
+    }
+
+    last_was_diff
+}
+
+fn render_diff_wrapper(text: &str, tag: DiffTag, out: &mut String) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+
+    let escape_refs = tag == DiffTag::Deleted;
+    write!(
+        out,
+        "#{}[{}]",
+        tag.func_name(),
+        escape_content(text, escape_refs)
+    )
+    .unwrap();
+    true
+}
+
+fn render_diff_wrapper_with_marked_footnotes(text: &str, tag: DiffTag, out: &mut String) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+
+    write!(out, "#{}[", tag.func_name()).unwrap();
+    render_content_with_marked_footnotes(text, tag, out);
+    out.push(']');
+    true
+}
+
+fn render_content_with_marked_footnotes(text: &str, tag: DiffTag, out: &mut String) {
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let Some(range) = footnote_call_range(&text[cursor..]) else {
+            break;
+        };
+        let start = cursor + range.start;
+        let end = cursor + range.end;
+
+        if start > cursor {
+            render_code_chunk(&text[cursor..start], tag, out);
+        }
+
+        render_marked_footnote_call(&text[start..end], tag, out);
+        cursor = end;
+    }
+
+    if cursor < text.len() {
+        render_code_chunk(&text[cursor..], tag, out);
+    }
+}
+
+fn render_code_chunk(text: &str, tag: DiffTag, out: &mut String) {
+    if tag == DiffTag::Deleted {
+        out.push_str(&escape_refs_only(text));
+    } else {
+        out.push_str(text);
+    }
+}
+
+fn render_marked_footnote_call(call_text: &str, tag: DiffTag, out: &mut String) {
+    let Some(body_range) = footnote_body_range(call_text) else {
+        render_diff_wrapper(call_text, tag, out);
+        return;
+    };
+
+    let (func, marker_func) = match tag {
+        DiffTag::Added => ("diff-added", "diff-added-marker"),
+        DiffTag::Deleted => ("diff-deleted", "diff-deleted-marker"),
+    };
+    let escaped_body = escape_content(
+        &call_text[body_range.start..body_range.end],
+        tag == DiffTag::Deleted,
+    );
+
+    write!(
+        out,
+        "#footnote(numbering: n => {marker_func}(n))[#{func}[{escaped_body}]"
+    )
+    .unwrap();
+    out.push_str(&call_text[body_range.end..]);
+}
+
 /// Render a modified block with per-span diff markup.
-fn render_modified(kind: &BlockKind, spans: &[DiffSpan], out: &mut String) {
+fn render_modified(
+    kind: &BlockKind,
+    spans: &[DiffSpan],
+    next: Option<&DiffResult>,
+    out: &mut String,
+) {
     match kind {
         BlockKind::Heading { depth } => write_heading_prefix(*depth, out),
         BlockKind::ListItem => out.push_str("- "),
         BlockKind::EnumItem { number } => write_enum_prefix(*number, out),
         BlockKind::TermItem => out.push_str("/ "),
         BlockKind::Paragraph => {}
-        BlockKind::Atomic | BlockKind::Parbreak => {}
+        BlockKind::FuncCall | BlockKind::Atomic | BlockKind::Parbreak => {}
     }
-    render_spans(spans, out);
+    if next_is_label(next) {
+        render_spans_before_label(spans, out);
+    } else {
+        render_spans(spans, out);
+    }
+}
+
+fn render_spans_before_label(spans: &[DiffSpan], out: &mut String) {
+    let mut prev_was_diff = false;
+    for span in spans {
+        if span.text.is_empty() {
+            continue;
+        }
+        match span.tag {
+            SpanTag::Inserted
+                if footnote_call_range(&span.text).is_none()
+                    && is_trackable_func_call(&span.text) =>
+            {
+                render_label_target_func_call(&span.text, DiffTag::Added, out);
+                prev_was_diff = false;
+            }
+            SpanTag::Equal => {
+                if prev_was_diff && (span.text.starts_with('(') || span.text.starts_with('[')) {
+                    out.push('\u{200B}');
+                }
+                out.push_str(&span.text);
+                prev_was_diff = false;
+            }
+            SpanTag::Deleted => {
+                if is_label_only(&span.text) {
+                    continue;
+                }
+                prev_was_diff = render_styled_content(&span.text, DiffTag::Deleted, out);
+            }
+            SpanTag::Inserted => {
+                if is_label_only(&span.text) {
+                    out.push_str(&span.text);
+                    prev_was_diff = false;
+                    continue;
+                }
+                if footnote_call_range(&span.text).is_some() {
+                    prev_was_diff = render_styled_content(&span.text, DiffTag::Added, out);
+                } else if is_trackable_func_call(&span.text) {
+                    render_label_target_func_call(&span.text, DiffTag::Added, out);
+                    prev_was_diff = false;
+                } else {
+                    prev_was_diff = render_diff_wrapper(&span.text, DiffTag::Added, out);
+                }
+            }
+        }
+    }
 }
 
 /// Render diff spans with markup for deleted/inserted text.
@@ -203,8 +429,7 @@ fn render_spans(spans: &[DiffSpan], out: &mut String) {
                     // last actual output.
                     continue;
                 }
-                write!(out, "#diff-deleted[{}]", escape_content(&span.text, true)).unwrap();
-                prev_was_diff = true;
+                prev_was_diff = render_styled_content(&span.text, DiffTag::Deleted, out);
             }
             SpanTag::Inserted => {
                 if is_label_only(&span.text) {
@@ -212,8 +437,7 @@ fn render_spans(spans: &[DiffSpan], out: &mut String) {
                     prev_was_diff = false;
                     continue;
                 }
-                write!(out, "#diff-added[{}]", escape_content(&span.text, false)).unwrap();
-                prev_was_diff = true;
+                prev_was_diff = render_styled_content(&span.text, DiffTag::Added, out);
             }
         }
     }
@@ -241,15 +465,27 @@ fn write_enum_prefix(number: Option<usize>, out: &mut String) {
 /// - Unbalanced `]` is escaped as `\]`.
 /// - If the content ends with an odd number of backslashes, a trailing space is
 ///   appended to prevent the closing `]` from being interpreted as `\]`.
-/// - When `escape_refs` is true, `@` is escaped as `\@` and `<` is escaped
-///   as `\<` to suppress reference resolution and label creation (used for
-///   deleted content where the referenced label may no longer exist or would
-///   create duplicates). Label literals inside `#ref(<label>, ...)` are left
-///   unchanged because they are code arguments rather than content labels.
-fn escape_content(s: &str, escape_refs: bool) -> String {
+/// - When `escape_refs` is true, `@` and `<` are escaped and `#ref(...)` calls
+///   are replaced with a human-readable placeholder. This suppresses reference
+///   resolution and label creation in deleted content, where the referenced
+///   label may no longer exist or would create duplicates.
+pub(crate) fn escape_content(s: &str, escape_refs: bool) -> String {
     let mut result = String::with_capacity(s.len());
     let mut depth: i32 = 0;
-    for (i, ch) in s.char_indices() {
+    let mut i = 0;
+
+    while i < s.len() {
+        if escape_refs
+            && s[i..].starts_with("#ref(")
+            && let Some(end) = ref_call_end(s, i)
+        {
+            result.push_str(&deleted_ref_placeholder(&s[i..end]));
+            i = end;
+            continue;
+        }
+
+        let ch = s[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
         match ch {
             '[' => {
                 depth += 1;
@@ -268,14 +504,13 @@ fn escape_content(s: &str, escape_refs: bool) -> String {
                 result.push('\\');
                 result.push('@');
             }
-            // Bare deleted labels are escaped so they do not create anchors.
-            // In `#ref(<label>, ...)`, though, the label is code and must stay bare.
-            '<' if escape_refs && !is_ref_label_arg(s, i) => {
+            '<' if escape_refs => {
                 result.push('\\');
                 result.push('<');
             }
             _ => result.push(ch),
         }
+        i += ch_len;
     }
     // If the result ends with an odd number of backslashes, the closing `]`
     // added by the caller would be interpreted as `\]` (an escaped bracket).
@@ -287,15 +522,167 @@ fn escape_content(s: &str, escape_refs: bool) -> String {
     result
 }
 
-/// True when `label_start` points at the `<` in the first argument to `#ref(...)`.
-fn is_ref_label_arg(s: &str, label_start: usize) -> bool {
-    // First require a real Typst label literal. Then look left: the first
-    // argument is preceded by `(`, and the call before that must be `#ref`.
-    TypstLabel::end(&s[label_start..]).is_some()
-        && s[..label_start]
-            .trim_end()
-            .strip_suffix('(')
-            .is_some_and(|prefix| prefix.trim_end().ends_with("#ref"))
+fn deleted_ref_placeholder(call: &str) -> String {
+    let Some(supplement) = ref_supplement(call).map(str::trim) else {
+        return "[deleted reference]".to_string();
+    };
+
+    if supplement.is_empty() {
+        "[deleted reference]".to_string()
+    } else {
+        format!("{} [deleted reference]", escape_content(supplement, true))
+    }
+}
+
+fn escape_refs_only(s: &str) -> String {
+    let mut result = String::with_capacity(s.len());
+    let mut i = 0;
+
+    while i < s.len() {
+        if s[i..].starts_with("#ref(")
+            && let Some(end) = ref_call_end(s, i)
+        {
+            result.push_str(&deleted_ref_placeholder(&s[i..end]));
+            i = end;
+            continue;
+        }
+
+        let ch = s[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        match ch {
+            '@' => {
+                result.push('\\');
+                result.push('@');
+            }
+            '<' => {
+                result.push('\\');
+                result.push('<');
+            }
+            _ => result.push(ch),
+        }
+        i += ch_len;
+    }
+
+    result
+}
+
+fn ref_call_end(s: &str, start: usize) -> Option<usize> {
+    let open = start + "#ref".len();
+    if !s[open..].starts_with('(') {
+        return None;
+    }
+    balanced_group_end(s, open, '(', ')')
+}
+
+fn ref_supplement(call: &str) -> Option<&str> {
+    let mut search_start = 0;
+    while let Some(offset) = call[search_start..].find("supplement") {
+        let start = search_start + offset;
+        if is_ident_boundary(call, start, "supplement") {
+            let mut i = start + "supplement".len();
+            i = skip_ws(call, i);
+            if call[i..].starts_with(':') {
+                i += 1;
+                i = skip_ws(call, i);
+                if call[i..].starts_with('[') {
+                    let end = balanced_group_end(call, i, '[', ']')?;
+                    return Some(&call[(i + 1)..(end - 1)]);
+                }
+            }
+        }
+        search_start = start + "supplement".len();
+    }
+
+    None
+}
+
+fn balanced_group_end(s: &str, start: usize, open: char, close: char) -> Option<usize> {
+    if !s[start..].starts_with(open) {
+        return None;
+    }
+
+    let mut i = start;
+    let mut depth = 0i32;
+    while i < s.len() {
+        let ch = s[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+
+        if ch == '\\' {
+            i += ch_len;
+            if i < s.len() {
+                i += s[i..].chars().next().unwrap().len_utf8();
+            }
+            continue;
+        }
+
+        if ch == '"' {
+            i = skip_string(s, i);
+            continue;
+        }
+
+        if open == '(' && ch == '[' {
+            i = balanced_group_end(s, i, '[', ']')?;
+            continue;
+        }
+
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + ch_len);
+            }
+        }
+
+        i += ch_len;
+    }
+
+    None
+}
+
+fn skip_string(s: &str, start: usize) -> usize {
+    let mut i = start + 1;
+    while i < s.len() {
+        let ch = s[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        i += ch_len;
+        if ch == '\\' {
+            if i < s.len() {
+                i += s[i..].chars().next().unwrap().len_utf8();
+            }
+        } else if ch == '"' {
+            break;
+        }
+    }
+    i
+}
+
+fn skip_ws(s: &str, mut i: usize) -> usize {
+    while i < s.len() {
+        let ch = s[i..].chars().next().unwrap();
+        if !ch.is_whitespace() {
+            break;
+        }
+        i += ch.len_utf8();
+    }
+    i
+}
+
+fn is_ident_boundary(s: &str, name_start: usize, name: &str) -> bool {
+    let before_ok = s[..name_start]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !is_ident_char(ch));
+    let after = name_start + name.len();
+    let after_ok = s[after..]
+        .chars()
+        .next()
+        .is_none_or(|ch| !is_ident_char(ch));
+    before_ok && after_ok
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'
 }
 
 #[cfg(test)]
@@ -343,10 +730,17 @@ mod tests {
     }
 
     #[test]
-    fn test_escape_content_ref_call_label_not_escaped_when_requested() {
+    fn test_escape_content_ref_call_replaced_when_requested() {
         assert_eq!(
             escape_content("compare #ref(<tbl-cobalt-notes>, supplement: [])", true),
-            "compare #ref(<tbl-cobalt-notes>, supplement: [])"
+            "compare [deleted reference]"
+        );
+        assert_eq!(
+            escape_content(
+                "compare #ref(<tbl-cobalt-notes>, supplement: [Table])",
+                true
+            ),
+            "compare Table [deleted reference]"
         );
     }
 
